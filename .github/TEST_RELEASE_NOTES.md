@@ -13,6 +13,10 @@
 2. **Say NO to any update prompt.** Accepting an update replaces this test build with the official Afterline, which doesn't have RedM support yet.
 3. Download the `.exe` below and run it. Windows SmartScreen may warn about an unknown app. You can check the file against the `.sha256` checksum.
 
+## What's new in this test build
+
+- **Fixed: chat not being captured on updated RedM/FiveM clients.** A game update removed the place Afterline read the server address from, so it kept saying "not currently connected to a server". It now reads the address from the loading screen, and still captures (as "Unknown Server") if it was started after you loaded in. Starting Afterline before you join a server gives the best result.
+
 ## What's being tested
 
 - RedM is detected as well as FiveM, and the status shows which game is running.
