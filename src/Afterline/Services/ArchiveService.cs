@@ -452,13 +452,7 @@ public sealed class ArchiveService
     }
 
     private static StreamReader OpenSharedReader(string path)
-        => new(new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            16 * 1024,
-            FileOptions.SequentialScan));
+        => SharedFileReader.OpenText(path);
 
     private static bool PathsEqual(string left, string right)
     {

@@ -671,7 +671,7 @@ public sealed class CaptureCoordinator : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(journalPath))
             throw new ArgumentException("A chatlog path is required.", nameof(journalPath));
 
-        string[] lines = await File.ReadAllLinesAsync(journalPath, cancellationToken);
+        string[] lines = await SharedFileReader.ReadAllLinesAsync(journalPath, cancellationToken);
         // The comparison can be sizeable for long chatlogs. Keep it off the UI
         // thread; the caller remains responsive while file content is checked.
         IReadOnlyList<ExistingLogReplayMatch> matches = await Task.Run(
@@ -712,8 +712,17 @@ public sealed class CaptureCoordinator : IAsyncDisposable
         DiagnosticLogger.Error(context, exception);
     }
 
+    // The game's DevTools port refuses connections while the game is starting
+    // or closing; that is a normal reconnect, not a capture failure.
     private static bool IsExpectedDevToolsInterruption(Exception exception)
         => exception is TaskCanceledException or System.Net.WebSockets.WebSocketException ||
+           exception is System.Net.Http.HttpRequestException
+           {
+               InnerException: System.Net.Sockets.SocketException
+               {
+                   SocketErrorCode: System.Net.Sockets.SocketError.ConnectionRefused
+               }
+           } ||
            exception is IOException io &&
            (io.Message.Contains("NUI target is not available", StringComparison.OrdinalIgnoreCase) ||
             io.Message.Contains("chat frame is not available", StringComparison.OrdinalIgnoreCase) ||

@@ -83,7 +83,7 @@ public sealed class NotesBookmarksService
         int? lineNumber = null;
         if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
         {
-            try { lineNumber = File.ReadLines(filePath).Count(); } catch { }
+            try { lineNumber = SharedFileReader.ReadLines(filePath).Count(); } catch { }
         }
 
         var saved = new NoteBookmarkEntry
@@ -164,7 +164,7 @@ public sealed class NotesBookmarksService
 
         try
         {
-            string[] lines = await File.ReadAllLinesAsync(filePath, cancellationToken);
+            string[] lines = await SharedFileReader.ReadAllLinesAsync(filePath, cancellationToken);
             string expected = entry.IsSystemMessage
                 ? entry.Text
                 : $"[{entry.CapturedAt:HH:mm:ss}] {entry.ContentWithoutTimestamp}";

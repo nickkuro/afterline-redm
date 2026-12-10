@@ -359,7 +359,7 @@ public partial class MainWindow
 
         try
         {
-            string[] lines = await File.ReadAllLinesAsync(filePath);
+            string[] lines = await SharedFileReader.ReadAllLinesAsync(filePath);
             IReadOnlyDictionary<int, ChatColorLineRecord> exactColors =
                 await ChatColorSidecarService.MatchLinesAsync(
                     filePath,

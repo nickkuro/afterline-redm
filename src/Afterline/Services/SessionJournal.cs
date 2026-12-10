@@ -353,7 +353,7 @@ public sealed class SessionJournal
             // timestamp-collapse signature. Streaming the active journal here
             // confirms the candidate against what was actually committed while
             // keeping ordinary capture free of extra disk reads.
-            return File.ReadLines(_activeFile)
+            return SharedFileReader.ReadLines(_activeFile)
                 .TakeLast(maximum)
                 .ToArray();
         }
@@ -401,7 +401,7 @@ public sealed class SessionJournal
             string path = GetArchivePath(archiveRoot, server.ArchiveLabel, date);
             if (!File.Exists(path))
                 return Array.Empty<string>();
-            return File.ReadLines(path)
+            return SharedFileReader.ReadLines(path)
                 .TakeLast(maximum)
                 .ToArray();
         }, cancellationToken);
@@ -498,7 +498,7 @@ public sealed class SessionJournal
             string? latest = FindLatestSameDayArchive(archiveRoot, archiveDate);
             return latest is null
                 ? Array.Empty<string>()
-                : File.ReadLines(latest).Skip(1).ToArray();
+                : SharedFileReader.ReadLines(latest).Skip(1).ToArray();
         }
         finally
         {
@@ -770,7 +770,7 @@ public sealed class SessionJournal
             return;
         }
 
-        string[] archiveTail = File.ReadLines(archiveFile)
+        string[] archiveTail = SharedFileReader.ReadLines(archiveFile)
             .TakeLast(Math.Max(backupLines.Length, 250))
             .ToArray();
         int overlap = FindOverlap(archiveTail, backupLines);
@@ -859,6 +859,11 @@ public sealed class SessionJournal
         await stream.FlushAsync(cancellationToken);
     }
 
+    // Sharing (0x20) and lock (0x21) violations: another program, such as
+    // cloud sync or antivirus, briefly holds the file.
+    private const int SharingViolation = unchecked((int)0x80070020);
+    private const int LockViolation = unchecked((int)0x80070021);
+
     private static async Task AppendLineAsync(
         string path,
         string line,
@@ -866,6 +871,25 @@ public sealed class SessionJournal
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await AppendLineOnceAsync(path, line, cancellationToken);
+                return;
+            }
+            catch (IOException ex) when (attempt < 6 && ex.HResult is SharingViolation or LockViolation)
+            {
+                await Task.Delay(25 * (1 << attempt), cancellationToken);
+            }
+        }
+    }
+
+    private static async Task AppendLineOnceAsync(
+        string path,
+        string line,
+        CancellationToken cancellationToken)
+    {
         await using FileStream stream = new(
             path,
             FileMode.Append,
