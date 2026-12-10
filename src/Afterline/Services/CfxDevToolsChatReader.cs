@@ -277,6 +277,15 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
         "return {address:(d||a),name:(h.serverName||h.projectName||h.hostname||'')};" +
         "})())";
 
+    // Since CitizenFX's October 2026 NUI changes, the root page no longer keeps a
+    // `serverAddress` global. The client still writes the connected address
+    // into `nuiHandoverData.serverAddress` of the frame named "loadingScreen",
+    // in that frame's own page context, so it is read there while it exists.
+    private const string LoadingScreenFrameName = "loadingScreen";
+    private const string ReadHandoverAddressExpression =
+        "(function(){try{var h=window.nuiHandoverData;return (h&&typeof h.serverAddress==='string')?h.serverAddress:'';}catch(_){return '';}})()";
+    private static readonly TimeSpan AddressSearchInterval = TimeSpan.FromSeconds(2);
+
     private static readonly JsonSerializerOptions ServerHintJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true
@@ -337,6 +346,17 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
     private string? _lastTargetDiagnosticSignature;
     private string? _lastFrameDiagnosticSignature;
     private bool _missingServerHintLogged;
+    // frameId -> id of that frame's default (page) execution context, from
+    // Runtime.executionContextCreated events.
+    private readonly ConcurrentDictionary<string, int> _defaultContexts = new(StringComparer.Ordinal);
+    // The last server address seen in the loading screen. It survives reader
+    // resets (the loading screen closes once you're in) and is cleared when
+    // the game closes or a different address appears.
+    private volatile string? _handoverAddress;
+    private DateTime _lastAddressSearchUtc = DateTime.MinValue;
+    private bool _chatWithoutAddress;
+    private DateTime _lastChatWithoutAddressCheckUtc = DateTime.MinValue;
+    private bool _unknownAddressCaptureLogged;
     private bool _multipleRootTargetsLogged;
     private bool _eventCaptureAvailable;
     private string[] _lastExactVisibleText = Array.Empty<string>();
@@ -364,7 +384,7 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
         await EnsureConnectedAsync(cancellationToken);
         await RefreshServerInfoAsync(cancellationToken);
 
-        if (string.IsNullOrWhiteSpace(_currentServer.Address))
+        if (string.IsNullOrWhiteSpace(_currentServer.Address) && !_chatWithoutAddress)
             throw new IOException("The game is running but is not currently connected to a server.");
 
         try
@@ -419,7 +439,7 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
         // manual Parse current chat call populated CurrentServer.
         await RefreshServerInfoAsync(cancellationToken);
 
-        if (string.IsNullOrWhiteSpace(_currentServer.Address))
+        if (string.IsNullOrWhiteSpace(_currentServer.Address) && !_chatWithoutAddress)
             return null;
 
         if (!_eventCaptureAvailable)
@@ -855,6 +875,9 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
         _requestId = 0;
         _frameId = null;
         _frameContexts.Clear();
+        _defaultContexts.Clear();
+        _lastAddressSearchUtc = DateTime.MinValue;
+        _chatWithoutAddress = false;
         _currentServer = ServerSessionInfo.Unknown;
         _lastResolutionAddress = null;
         _lastResolutionAttemptUtc = DateTime.MinValue;
@@ -1002,6 +1025,15 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
         ServerHint hint = await ReadServerHintAsync(cancellationToken);
         string? address = NullIfBlank(hint.Address);
         string? name = CleanServerName(NullIfBlank(hint.Name));
+        // Addresses from the root page come from the game client itself. The
+        // loading screen is a server's own page, so its value is only trusted
+        // for HTTP lookups when it is a public IP address.
+        bool fromRootPage = address is not null;
+
+        if (address is null)
+        {
+            address = await TryReadLoadingScreenAddressAsync(cancellationToken) ?? _handoverAddress;
+        }
 
         if (string.IsNullOrWhiteSpace(address))
         {
@@ -1009,14 +1041,23 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
             {
                 _missingServerHintLogged = true;
                 DiagnosticLogger.Warn(
-                    "Game chat NUI was reached, but its root page did not expose an active server address. Check automatic capture settings and export this report if the state persists while connected.");
+                    "Game chat NUI was reached, but no active server address was exposed by the root page or the loading screen.");
             }
             _currentServer = ServerSessionInfo.Unknown;
             _lastResolutionAddress = null;
+            _chatWithoutAddress = await HasChatSurfaceAsync(cancellationToken);
+            if (_chatWithoutAddress && !_unknownAddressCaptureLogged)
+            {
+                _unknownAddressCaptureLogged = true;
+                DiagnosticLogger.Warn(
+                    "The game no longer exposes the server address after the loading screen. Chat is visible, so it is being captured as Unknown Server until an address is seen.");
+            }
             return;
         }
 
         _missingServerHintLogged = false;
+        _chatWithoutAddress = false;
+        bool allowNetworkLookup = fromRootPage || IsPublicIpEndpoint(address);
 
         string normalizedAddress = NormalizeAddress(address);
         if (ServerSessionInfo.IsGenericServerName(name)) name = null;
@@ -1029,7 +1070,8 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
             _lastResolutionAddress,
             StringComparison.OrdinalIgnoreCase);
 
-        bool shouldResolve = string.IsNullOrWhiteSpace(name) &&
+        bool shouldResolve = allowNetworkLookup &&
+            string.IsNullOrWhiteSpace(name) &&
             (addressChanged || DateTime.UtcNow - _lastResolutionAttemptUtc >= TimeSpan.FromSeconds(5));
 
         if (shouldResolve)
@@ -1054,7 +1096,8 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
             out ServerTimeZoneHint? cachedTimeZone)
             ? cachedTimeZone ?? ServerTimeZoneHint.Empty
             : ServerTimeZoneHint.Empty;
-        bool shouldResolveTimeZone = timeZone == ServerTimeZoneHint.Empty &&
+        bool shouldResolveTimeZone = allowNetworkLookup &&
+            timeZone == ServerTimeZoneHint.Empty &&
             (!string.Equals(
                  normalizedAddress,
                  _lastTimeZoneResolutionAddress,
@@ -1081,6 +1124,133 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
             TimeZoneIdHint = timeZone.TimeZoneId,
             UtcOffsetMinutesHint = timeZone.UtcOffsetMinutes
         };
+    }
+
+    // Reads nuiHandoverData.serverAddress from the loading screen frame's page
+    // context while that frame exists, and remembers it. Rate-limited.
+    private async Task<string?> TryReadLoadingScreenAddressAsync(CancellationToken cancellationToken)
+    {
+        if (DateTime.UtcNow - _lastAddressSearchUtc < AddressSearchInterval) return null;
+        _lastAddressSearchUtc = DateTime.UtcNow;
+
+        try
+        {
+            JsonElement frameTree = await RequestAsync("Page.getFrameTree", new { }, cancellationToken);
+            foreach (string frameId in CollectFrameIdsByName(frameTree, LoadingScreenFrameName))
+            {
+                if (!_defaultContexts.TryGetValue(frameId, out int contextId)) continue;
+
+                JsonElement result = await RequestAsync("Runtime.evaluate", new
+                {
+                    expression = ReadHandoverAddressExpression,
+                    contextId,
+                    returnByValue = true
+                }, cancellationToken);
+
+                if (!result.TryGetProperty("result", out JsonElement runtimeResult) ||
+                    !runtimeResult.TryGetProperty("value", out JsonElement value) ||
+                    value.ValueKind != JsonValueKind.String)
+                    continue;
+
+                string? address = NullIfBlank(value.GetString());
+                if (address is null || !IsPlausibleServerAddress(address)) continue;
+
+                if (!string.Equals(address, _handoverAddress, StringComparison.OrdinalIgnoreCase))
+                    DiagnosticLogger.Info("Server address read from the game's loading screen.");
+                _handoverAddress = address;
+                return address;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The loading screen can close at any moment; try again later.
+        }
+
+        return null;
+    }
+
+    // Whether the current chat frame shows a known chat layout. Checked at
+    // most every few seconds; only used when no server address is known.
+    private async Task<bool> HasChatSurfaceAsync(CancellationToken cancellationToken)
+    {
+        if (DateTime.UtcNow - _lastChatWithoutAddressCheckUtc < AddressSearchInterval)
+            return _chatWithoutAddress;
+        _lastChatWithoutAddressCheckUtc = DateTime.UtcNow;
+
+        ChatProbeResult? probe = await TryProbeAsync(_contextId, cancellationToken);
+        return probe is { HasChat: true };
+    }
+
+    // Forget the remembered loading screen address, e.g. when the game closes.
+    public void ForgetServerAddress()
+    {
+        _handoverAddress = null;
+        _chatWithoutAddress = false;
+        _unknownAddressCaptureLogged = false;
+    }
+
+    internal static IReadOnlyList<string> CollectFrameIdsByName(JsonElement result, string frameName)
+    {
+        var ids = new List<string>();
+        if (result.TryGetProperty("frameTree", out JsonElement frameTree))
+            CollectFrameIdsByNameRecursive(frameTree, frameName, ids);
+        return ids;
+    }
+
+    private static void CollectFrameIdsByNameRecursive(JsonElement tree, string frameName, List<string> ids)
+    {
+        if (tree.TryGetProperty("frame", out JsonElement frame) &&
+            frame.TryGetProperty("name", out JsonElement name) &&
+            string.Equals(name.GetString(), frameName, StringComparison.Ordinal) &&
+            frame.TryGetProperty("id", out JsonElement id) &&
+            id.GetString() is string idText &&
+            !string.IsNullOrWhiteSpace(idText))
+            ids.Add(idText);
+
+        if (!tree.TryGetProperty("childFrames", out JsonElement children) || children.ValueKind != JsonValueKind.Array)
+            return;
+
+        foreach (JsonElement child in children.EnumerateArray())
+            CollectFrameIdsByNameRecursive(child, frameName, ids);
+    }
+
+    // host:port with a sane length and character set (IPv4, [IPv6] or a name).
+    internal static bool IsPlausibleServerAddress(string address)
+    {
+        if (address.Length is < 3 or > 255) return false;
+        foreach (char c in address)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or ':' or '[' or ']'))
+                return false;
+        }
+        return TryBuildServerBaseUri(address, out Uri? uri) && !string.IsNullOrEmpty(uri.Host);
+    }
+
+    // True only for a public IP address literal with a port: never loopback,
+    // private, link-local, carrier-grade NAT or unique-local ranges, and never
+    // a host name. Used before making HTTP requests to an address that came
+    // from a server's own loading screen page.
+    internal static bool IsPublicIpEndpoint(string address)
+    {
+        if (!TryBuildServerBaseUri(address, out Uri? uri)) return false;
+        if (!IPAddress.TryParse(uri.Host.Trim('[', ']'), out IPAddress? ip)) return false;
+        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any)) return false;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            byte[] b = ip.GetAddressBytes();
+            return !(b[0] == 10 ||
+                     b[0] == 0 ||
+                     (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                     (b[0] == 192 && b[1] == 168) ||
+                     (b[0] == 169 && b[1] == 254) ||
+                     (b[0] == 100 && b[1] >= 64 && b[1] <= 127) ||
+                     b[0] >= 224);
+        }
+
+        return !(ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast ||
+                 (ip.GetAddressBytes()[0] & 0xFE) == 0xFC);
     }
 
     private async Task<ServerTimeZoneHint> TryResolveServerTimeZoneAsync(
@@ -1381,6 +1551,48 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
         }
     }
 
+    // Keeps frameId -> default page context ids up to date, so a frame's own
+    // page globals (such as the loading screen's nuiHandoverData) can be read.
+    private bool TrackExecutionContext(JsonElement message)
+    {
+        if (!message.TryGetProperty("method", out JsonElement method)) return false;
+        string? name = method.GetString();
+        message.TryGetProperty("params", out JsonElement parameters);
+
+        switch (name)
+        {
+            case "Runtime.executionContextCreated":
+                if (parameters.ValueKind == JsonValueKind.Object &&
+                    parameters.TryGetProperty("context", out JsonElement context) &&
+                    context.TryGetProperty("id", out JsonElement id) &&
+                    id.TryGetInt32(out int contextId) &&
+                    context.TryGetProperty("auxData", out JsonElement aux) &&
+                    aux.ValueKind == JsonValueKind.Object &&
+                    aux.TryGetProperty("isDefault", out JsonElement isDefault) &&
+                    isDefault.ValueKind == JsonValueKind.True &&
+                    aux.TryGetProperty("frameId", out JsonElement frameId) &&
+                    frameId.GetString() is string frameIdText)
+                    _defaultContexts[frameIdText] = contextId;
+                return true;
+            case "Runtime.executionContextDestroyed":
+                if (parameters.ValueKind == JsonValueKind.Object &&
+                    parameters.TryGetProperty("executionContextId", out JsonElement destroyed) &&
+                    destroyed.TryGetInt32(out int destroyedId))
+                {
+                    foreach ((string key, int value) in _defaultContexts)
+                    {
+                        if (value == destroyedId) _defaultContexts.TryRemove(key, out _);
+                    }
+                }
+                return true;
+            case "Runtime.executionContextsCleared":
+                _defaultContexts.Clear();
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private async Task ReceivePumpAsync(
         ClientWebSocket socket,
         CancellationToken cancellationToken)
@@ -1429,6 +1641,8 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
 
     private void HandleProtocolEvent(JsonElement message)
     {
+        if (TrackExecutionContext(message)) return;
+
         if (!message.TryGetProperty("method", out JsonElement method) ||
             !string.Equals(method.GetString(), "Runtime.bindingCalled", StringComparison.Ordinal) ||
             !message.TryGetProperty("params", out JsonElement parameters) ||

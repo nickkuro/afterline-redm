@@ -792,6 +792,8 @@ public sealed class CaptureCoordinator : IAsyncDisposable
         try
         {
             await _reader.ResetAsync();
+            // The game closed: a remembered loading-screen address is stale.
+            _reader.ForgetServerAddress();
             _nuiUnavailableSince = null;
 
             if (_journal.HasActiveSession || _currentServer is not null)
