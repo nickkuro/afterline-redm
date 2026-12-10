@@ -611,6 +611,39 @@ internal static class SessionRecoverySmokeTest
               {"frame":{"id":"client","url":"https://cfx-nui-client/index.html"}}
             ]}}
             """);
+        using JsonDocument namedFrames = JsonDocument.Parse("""
+            {"frameTree":{"frame":{"id":"root","name":"","url":"nui://game/ui/root.html"},"childFrames":[
+              {"frame":{"id":"load","name":"loadingScreen","url":"https://cfx-nui-myloading/index.html"}},
+              {"frame":{"id":"chat","name":"chat","url":"https://cfx-nui-chat/html/index.html"}}
+            ]}}
+            """);
+        if (!CfxDevToolsChatReader.CollectFrameIdsByName(namedFrames.RootElement, "loadingScreen").SequenceEqual(new[] { "load" }))
+            throw new InvalidOperationException("The loading screen frame was not found by name.");
+
+        var addressCases = new (string Address, bool Plausible, bool Public)[]
+        {
+            ("51.83.12.7:30120", true, true),
+            ("[2001:4860:4860::8888]:30120", true, true),
+            ("127.0.0.1:30120", true, false),
+            ("192.168.1.20:30120", true, false),
+            ("10.0.0.5:30120", true, false),
+            ("172.20.0.1:30120", true, false),
+            ("100.64.1.1:30120", true, false),
+            ("169.254.1.1:30120", true, false),
+            ("[fd00::1]:30120", true, false),
+            ("[fe80::1]:30120", true, false),
+            ("play.example.com:30120", true, false),
+            ("http://evil.example/x", false, false),
+            ("1.2.3.4:30120/path", false, false),
+            ("", false, false)
+        };
+        foreach ((string address, bool plausible, bool isPublic) in addressCases)
+        {
+            if (CfxDevToolsChatReader.IsPlausibleServerAddress(address) != plausible ||
+                (plausible && CfxDevToolsChatReader.IsPublicIpEndpoint(address) != isPublic))
+                throw new InvalidOperationException($"Server address '{address}' was not classified correctly.");
+        }
+
         IReadOnlyList<string> frames = CfxDevToolsChatReader.CollectNuiFrameIds(frameTree.RootElement);
         if (!frames.SequenceEqual(new[] { "client", "chat", "custom" }))
             throw new InvalidOperationException(
