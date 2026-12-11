@@ -19,6 +19,7 @@ internal static class SessionRecoverySmokeTest
         CaptureCoordinator.RunFocusIndependentContinuitySmokeTest();
         CfxDevToolsChatReader.RunEventCaptureSmokeTest();
         VerifyCfxGameSupport();
+        VerifySharedChatlogReads(archiveRoot);
         GlobalHotkeySafety.RunSmokeTest();
         CanaryBuildHistory.ValidatePackagedBuild();
         GameWindowCaptureService.RunFrameValidationSmokeTest();
@@ -490,6 +491,34 @@ internal static class SessionRecoverySmokeTest
         {
             throw new InvalidOperationException(
                 "Archive safety limiting did not restrict content reads to the newest files.");
+        }
+    }
+
+    // Reading a chatlog must never block the capture writer from appending
+    // to it (the "being used by another process" failure).
+    private static void VerifySharedChatlogReads(string archiveRoot)
+    {
+        Directory.CreateDirectory(archiveRoot);
+        string path = Path.Combine(archiveRoot, "shared-read-smoke.txt");
+        File.WriteAllLines(path, new[] { "first", "second" });
+        try
+        {
+            using (StreamReader reader = SharedFileReader.OpenText(path))
+            {
+                if (reader.ReadLine() != "first")
+                    throw new InvalidOperationException("The shared chatlog reader returned the wrong first line.");
+
+                using var writer = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+                writer.Write("third\n"u8);
+            }
+
+            string[] lines = SharedFileReader.ReadLines(path).ToArray();
+            if (lines.Length != 3 || lines[2] != "third")
+                throw new InvalidOperationException("Appending while a chatlog was being read did not work.");
+        }
+        finally
+        {
+            File.Delete(path);
         }
     }
 

@@ -964,10 +964,25 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
         _connectionCts = connectionCts;
         _receivePump = Task.Run(() => ReceivePumpAsync(socket, connectionCts.Token));
 
+        // Enable runtime events first so every frame's page context is known.
+        // That lets the loading screen's server address be read even while
+        // the loading screen (a nui:// page) is the only frame on screen.
+        bool runtimeEnabled = false;
+        try
+        {
+            await RequestAsync("Runtime.enable", new { }, linked.Token);
+            runtimeEnabled = true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+        }
+
         JsonElement frameTree = await RequestAsync("Page.getFrameTree", new { }, linked.Token);
         IReadOnlyList<string> frameIds = CollectNuiFrameIds(frameTree);
         if (frameIds.Count == 0)
         {
+            if (runtimeEnabled)
+                await TryReadLoadingScreenAddressAsync(linked.Token);
             LogChangedFrameDiagnostic(frameTree);
             throw new IOException("The game's chat frame is not available yet.");
         }
@@ -985,7 +1000,8 @@ public sealed class CfxDevToolsChatReader : IAsyncDisposable
 
         try
         {
-            await RequestAsync("Runtime.enable", new { }, linked.Token);
+            if (!runtimeEnabled)
+                await RequestAsync("Runtime.enable", new { }, linked.Token);
             await RequestAsync("Runtime.addBinding", new
             {
                 name = ChatChangedBinding,

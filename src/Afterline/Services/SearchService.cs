@@ -56,7 +56,7 @@ public sealed class SearchService
             if (!MatchesArchiveFilters(file, serverFilter, fromDate, toDate)) continue;
 
             string[] lines;
-            try { lines = await File.ReadAllLinesAsync(file, cancellationToken); }
+            try { lines = await SharedFileReader.ReadAllLinesAsync(file, cancellationToken); }
             catch { continue; }
 
             // Extended search behaves like an AND filter across the chatlog. This is useful for
