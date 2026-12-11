@@ -15,7 +15,10 @@
 
 ## What's new in this test build
 
-- **Fixed: chat not being captured on updated RedM/FiveM clients.** A game update removed the place Afterline read the server address from, so it kept saying "not currently connected to a server". It now reads the address from the loading screen, and still captures (as "Unknown Server") if it was started after you loaded in. Starting Afterline before you join a server gives the best result.
+- **Fixed: logs saved as "Unknown Server".** Afterline now reads the server address while the loading screen is showing, so chatlogs are named after the server again and same-day sessions continue in one file. Start Afterline before you join a server.
+- **Fixed: "being used by another process" errors.** Afterline's own features (Log Reader, search, duplicate checks) no longer block it from writing to the chatlog you're in.
+- **Fixed: chat not being captured on updated RedM/FiveM clients** (since test 2). If Afterline is started after you've loaded in, it still captures, as "Unknown Server".
+- "Connection refused" while the game is starting or closing is no longer logged as an error.
 
 ## What's being tested
 
