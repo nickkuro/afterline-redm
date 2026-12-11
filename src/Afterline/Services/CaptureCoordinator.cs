@@ -712,17 +712,13 @@ public sealed class CaptureCoordinator : IAsyncDisposable
         DiagnosticLogger.Error(context, exception);
     }
 
-    // The game's DevTools port refuses connections while the game is starting
-    // or closing; that is a normal reconnect, not a capture failure.
+    // The only HTTP request whose failure reaches here is the reader's request
+    // to the game's local DevTools endpoint (server info lookups handle their
+    // own errors). It is refused or reset while the game starts, closes or
+    // reloads its UI; that is a normal reconnect, not a capture failure.
     private static bool IsExpectedDevToolsInterruption(Exception exception)
         => exception is TaskCanceledException or System.Net.WebSockets.WebSocketException ||
-           exception is System.Net.Http.HttpRequestException
-           {
-               InnerException: System.Net.Sockets.SocketException
-               {
-                   SocketErrorCode: System.Net.Sockets.SocketError.ConnectionRefused
-               }
-           } ||
+           exception is System.Net.Http.HttpRequestException ||
            exception is IOException io &&
            (io.Message.Contains("NUI target is not available", StringComparison.OrdinalIgnoreCase) ||
             io.Message.Contains("chat frame is not available", StringComparison.OrdinalIgnoreCase) ||
